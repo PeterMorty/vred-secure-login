@@ -1,0 +1,42 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: VRED Secure Login 1.0.0\n"
+"Language: es_ES\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+"X-Domain: vred-secure-login\n"
+
+msgid "VRED Secure Login"
+msgstr "VRED Secure Login"
+
+msgid "Lightweight custom login URL and login attempt limiting for WordPress."
+msgstr "URL de acceso personalizada y limitación de intentos de acceso para WordPress."
+
+msgid "Limit login attempts"
+msgstr "Limitar intentos de acceso"
+
+msgid "Custom login URL"
+msgstr "URL de acceso personalizada"
+
+msgid "Login path"
+msgstr "Ruta de acceso"
+
+msgid "The login path must contain 3–64 lowercase letters, numbers or hyphens, without leading or trailing hyphens."
+msgstr "La ruta de acceso debe contener entre 3 y 64 letras minúsculas, números o guiones, sin guiones al principio ni al final."
+
+msgid "That login path is reserved by WordPress or VRED Secure Login."
+msgstr "Esa ruta de acceso está reservada por WordPress o VRED Secure Login."
+
+msgid "That login path is already in use on this site."
+msgstr "Esa ruta de acceso ya está siendo utilizada en este sitio."
+
+msgid "The custom login URL requires a permalink structure other than Plain."
+msgstr "La URL de acceso personalizada requiere una estructura de enlaces permanentes distinta de Simple."
+
+msgid "<strong>Error:</strong> Too many login attempts. Please try again later."
+msgstr "<strong>Error:</strong> Demasiados intentos de acceso. Inténtalo de nuevo más tarde."
+
+msgid "VRED Secure Login does not support WordPress Multisite."
+msgstr "VRED Secure Login no es compatible con WordPress Multisite."
