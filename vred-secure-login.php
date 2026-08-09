@@ -27,6 +27,5 @@ require_once VRED_SECURE_LOGIN_PATH . 'includes/class-login-router.php';
 require_once VRED_SECURE_LOGIN_PATH . 'includes/class-plugin.php';
 
 register_activation_hook( VRED_SECURE_LOGIN_FILE, array( 'VRED\\SecureLogin\\Plugin', 'activate' ) );
-register_deactivation_hook( VRED_SECURE_LOGIN_FILE, array( 'VRED\\SecureLogin\\Plugin', 'deactivate' ) );
 
-add_action( 'plugins_loaded', array( 'VRED\\SecureLogin\\Plugin', 'bootstrap' ) );
+VRED\SecureLogin\Plugin::bootstrap();

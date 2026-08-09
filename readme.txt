@@ -26,7 +26,7 @@ No telemetry, advertising, external services, activity logs or unrelated securit
 2. Activate VRED Secure Login.
 3. Configure it in the VRED Secure Login section under Settings > General.
 
-The login attempt limiter is enabled by default with a fixed 5-attempt / 15-minute window and a 30-minute lockout. The custom login URL is disabled by default.
+The login attempt limiter is enabled by default with a fixed 5-attempt / 15-minute window and a 30-minute lockout. The custom login URL is disabled by default and requires pretty permalinks without `index.php`.
 
 == Frequently Asked Questions ==
 

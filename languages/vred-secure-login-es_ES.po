@@ -32,8 +32,8 @@ msgstr "Esa ruta de acceso está reservada por WordPress o VRED Secure Login."
 msgid "That login path is already in use on this site."
 msgstr "Esa ruta de acceso ya está siendo utilizada en este sitio."
 
-msgid "The custom login URL requires a permalink structure other than Plain."
-msgstr "La URL de acceso personalizada requiere una estructura de enlaces permanentes distinta de Simple."
+msgid "The custom login URL requires pretty permalinks without index.php."
+msgstr "La URL de acceso personalizada requiere enlaces permanentes amigables sin index.php."
 
 msgid "<strong>Error:</strong> Too many login attempts. Please try again later."
 msgstr "<strong>Error:</strong> Demasiados intentos de acceso. Inténtalo de nuevo más tarde."

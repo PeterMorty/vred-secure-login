@@ -33,63 +33,66 @@ final class Attempt_Repository {
 		return null !== $wpdb->get_var( $sql );
 	}
 
-	/** Atomically register one failed attempt. */
+	/** Register one failed attempt with an atomic counter transition. */
 	public function register_failure( string $bucket_key, int $threshold, int $window_seconds, int $lockout_seconds, int $now ): void {
 		global $wpdb;
 
 		$table          = self::table_name();
 		$window_expires = $now + $window_seconds;
+		$blocked_until  = $now + $lockout_seconds;
 
 		$wpdb->query(
 			$wpdb->prepare(
-				"INSERT INTO {$table} (bucket_key, attempts, window_expires, blocked_until)
-				VALUES (%s, 1, %d, 0)
-				ON DUPLICATE KEY UPDATE
-				attempts = IF(blocked_until > %d, attempts, IF(blocked_until > 0 OR window_expires <= %d, 1, LEAST(attempts + 1, 65535))),
-				window_expires = IF(blocked_until > %d, window_expires, IF(blocked_until > 0 OR window_expires <= %d, %d, window_expires)),
-				blocked_until = IF(blocked_until > %d, blocked_until, 0)",
-				$bucket_key,
-				$window_expires,
-				$now,
-				$now,
-				$now,
-				$now,
-				$window_expires,
-				$now
+				"INSERT IGNORE INTO {$table} (bucket_key, attempts, window_expires, blocked_until) VALUES (%s, 0, 0, 0)",
+				$bucket_key
 			)
 		);
 
 		$wpdb->query(
 			$wpdb->prepare(
 				"UPDATE {$table}
-				SET blocked_until = IF(attempts >= %d, %d, 0)
-				WHERE bucket_key = %s AND blocked_until <= %d",
+				SET blocked_until = CASE
+						WHEN blocked_until > %d THEN blocked_until
+						WHEN window_expires <= %d THEN IF(%d <= 1, %d, 0)
+						WHEN attempts + 1 >= %d THEN %d
+						ELSE 0
+					END,
+					attempts = CASE
+						WHEN window_expires <= %d THEN 1
+						ELSE LEAST(attempts + 1, 65535)
+					END,
+					window_expires = CASE
+						WHEN window_expires <= %d THEN %d
+						ELSE window_expires
+					END
+				WHERE bucket_key = %s",
+				$now,
+				$now,
 				$threshold,
-				$now + $lockout_seconds,
-				$bucket_key,
-				$now
+				$blocked_until,
+				$threshold,
+				$blocked_until,
+				$now,
+				$now,
+				$window_expires,
+				$bucket_key
 			)
 		);
 	}
 
-	/** Delete multiple counter buckets in one query. */
-	public function delete_many( array $bucket_keys ): void {
+	/** Clear a successful account bucket only when it is not blocked. */
+	public function clear_if_not_blocked( string $bucket_key, int $now ): void {
 		global $wpdb;
 
-		$bucket_keys = array_values( array_unique( array_filter( $bucket_keys ) ) );
+		$table = self::table_name();
 
-		if ( empty( $bucket_keys ) ) {
-			return;
-		}
-
-		$table        = self::table_name();
-		$placeholders = implode( ', ', array_fill( 0, count( $bucket_keys ), '%s' ) );
-		$sql          = $wpdb->prepare(
-			"DELETE FROM {$table} WHERE bucket_key IN ({$placeholders})",
-			...$bucket_keys
+		$wpdb->query(
+			$wpdb->prepare(
+				"UPDATE {$table} SET attempts = 0, window_expires = 0 WHERE bucket_key = %s AND blocked_until <= %d",
+				$bucket_key,
+				$now
+			)
 		);
-
-		$wpdb->query( $sql );
 	}
 
 	/** Occasionally remove stale counters while failures are already being processed. */

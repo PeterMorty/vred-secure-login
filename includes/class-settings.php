@@ -16,7 +16,7 @@ final class Settings {
 
 	/** Register settings hooks. */
 	public function register_hooks(): void {
-		add_action( 'update_option_' . self::OPTION, array( $this, 'sync_rewrite_rules' ), 10, 2 );
+		add_action( 'update_option_permalink_structure', array( $this, 'handle_permalink_change' ), 10, 2 );
 
 		if ( is_admin() ) {
 			add_action( 'admin_init', array( $this, 'register_settings' ), 99 );
@@ -37,6 +37,21 @@ final class Settings {
 			'login_slug'         => 'panel',
 			'rate_limit_enabled' => 1,
 		);
+	}
+
+	/** Check whether the current permalink structure can expose a clean private route. */
+	public static function custom_url_supported( ?string $structure = null ): bool {
+		$structure = null === $structure ? (string) get_option( 'permalink_structure' ) : $structure;
+		$structure = ltrim( $structure, '/' );
+
+		return '' !== $structure && ! str_starts_with( $structure, 'index.php/' );
+	}
+
+	/** Check whether a stored slug can safely be enabled now. */
+	public static function login_slug_available( string $slug ): bool {
+		return self::valid_login_slug( $slug )
+			&& ! self::reserved_login_slug( $slug )
+			&& ! self::login_slug_conflicts( $slug );
 	}
 
 	/** Register settings in the WordPress General Settings screen. */
@@ -98,21 +113,21 @@ final class Settings {
 		$login_slug                = $input['login_slug'] ?? '';
 		$new['login_slug']         = is_string( $login_slug ) ? strtolower( trim( $login_slug ) ) : '';
 
-		if ( ! $this->valid_login_slug( $new['login_slug'] ) ) {
+		if ( ! self::valid_login_slug( $new['login_slug'] ) ) {
 			add_settings_error(
 				self::OPTION,
 				'invalid_login_slug',
 				__( 'The login path must contain 3–64 lowercase letters, numbers or hyphens, without leading or trailing hyphens.', 'vred-secure-login' )
 			);
 			$error = true;
-		} elseif ( $this->reserved_login_slug( $new['login_slug'] ) ) {
+		} elseif ( self::reserved_login_slug( $new['login_slug'] ) ) {
 			add_settings_error(
 				self::OPTION,
 				'reserved_login_slug',
 				__( 'That login path is reserved by WordPress or VRED Secure Login.', 'vred-secure-login' )
 			);
 			$error = true;
-		} elseif ( $new['custom_url_enabled'] && ( empty( $old['custom_url_enabled'] ) || $new['login_slug'] !== $old['login_slug'] ) && $this->login_slug_conflicts( $new['login_slug'] ) ) {
+		} elseif ( $new['custom_url_enabled'] && self::login_slug_conflicts( $new['login_slug'] ) ) {
 			add_settings_error(
 				self::OPTION,
 				'login_slug_conflict',
@@ -121,11 +136,11 @@ final class Settings {
 			$error = true;
 		}
 
-		if ( $new['custom_url_enabled'] && '' === (string) get_option( 'permalink_structure' ) ) {
+		if ( $new['custom_url_enabled'] && ! self::custom_url_supported() ) {
 			add_settings_error(
 				self::OPTION,
-				'plain_permalinks',
-				__( 'The custom login URL requires a permalink structure other than Plain.', 'vred-secure-login' )
+				'unsupported_permalinks',
+				__( 'The custom login URL requires pretty permalinks without index.php.', 'vred-secure-login' )
 			);
 			$error = true;
 		}
@@ -133,26 +148,20 @@ final class Settings {
 		return $error ? $old : $new;
 	}
 
-	/** Synchronize stored rewrite rules after routing settings change. */
-	public function sync_rewrite_rules( mixed $old_value, mixed $new_value ): void {
-		$old = wp_parse_args( is_array( $old_value ) ? $old_value : array(), self::defaults() );
-		$new = wp_parse_args( is_array( $new_value ) ? $new_value : array(), self::defaults() );
-
-		if ( (int) $old['custom_url_enabled'] === (int) $new['custom_url_enabled'] && $old['login_slug'] === $new['login_slug'] ) {
+	/** Disable the private route when permalinks no longer support it. */
+	public function handle_permalink_change( mixed $old_value, mixed $new_value ): void {
+		if ( self::custom_url_supported( is_string( $new_value ) ? $new_value : '' ) ) {
 			return;
 		}
 
-		if ( ! empty( $old['custom_url_enabled'] ) ) {
-			$old_router = new Login_Router( $old );
-			$old_router->unregister_rewrite_rule();
+		$settings = self::get();
+
+		if ( empty( $settings['custom_url_enabled'] ) ) {
+			return;
 		}
 
-		if ( ! empty( $new['custom_url_enabled'] ) && '' !== (string) get_option( 'permalink_structure' ) ) {
-			$new_router = new Login_Router( $new );
-			$new_router->register_rewrite_rule();
-		}
-
-		flush_rewrite_rules( false );
+		$settings['custom_url_enabled'] = 0;
+		update_option( self::OPTION, $settings );
 	}
 
 	/** Render rate limiter toggle. */
@@ -180,32 +189,41 @@ final class Settings {
 	}
 
 	/** Validate strict login path format. */
-	private function valid_login_slug( string $slug ): bool {
+	private static function valid_login_slug( string $slug ): bool {
 		$length = strlen( $slug );
 
 		return $length >= 3 && $length <= 64 && 1 === preg_match( '/^[a-z0-9]+(?:-[a-z0-9]+)*$/', $slug );
 	}
 
 	/** Check reserved paths. */
-	private function reserved_login_slug( string $slug ): bool {
+	private static function reserved_login_slug( string $slug ): bool {
 		$reserved = array(
 			'admin',
+			'atom',
 			'dashboard',
+			'embed',
 			'feed',
+			'index',
 			'login',
+			'rdf',
+			'rss',
+			'rss2',
+			'wp-activate',
 			'wp-admin',
 			'wp-content',
 			'wp-includes',
 			'wp-json',
 			'wp-login',
+			'wp-register',
+			'wp-signup',
 			'xmlrpc',
 		);
 
-		return in_array( $slug, $reserved, true );
+		return 1 === preg_match( '/^[0-9]+$/', $slug ) || in_array( $slug, $reserved, true );
 	}
 
-	/** Check direct conflicts with public content or another exact rewrite rule. */
-	private function login_slug_conflicts( string $slug ): bool {
+	/** Check direct conflicts with public content, files or exact rewrite rules. */
+	private static function login_slug_conflicts( string $slug ): bool {
 		if ( 0 !== url_to_postid( home_url( '/' . $slug . '/' ) ) ) {
 			return true;
 		}
@@ -214,9 +232,31 @@ final class Settings {
 			return true;
 		}
 
-		$rules = get_option( 'rewrite_rules', array() );
-		$rule  = '^' . preg_quote( $slug, '#' ) . '/?$';
+		$rules      = get_option( 'rewrite_rules', array() );
+		$quoted     = preg_quote( $slug, '#' );
+		$candidates = array_unique(
+			array(
+				$slug . '/?$',
+				'^' . $slug . '/?$',
+				$slug . '$',
+				'^' . $slug . '$',
+				$quoted . '/?$',
+				'^' . $quoted . '/?$',
+				$quoted . '$',
+				'^' . $quoted . '$',
+			)
+		);
 
-		return is_array( $rules ) && isset( $rules[ $rule ] );
+		if ( ! is_array( $rules ) ) {
+			return false;
+		}
+
+		foreach ( $candidates as $rule ) {
+			if ( isset( $rules[ $rule ] ) && 'index.php' !== $rules[ $rule ] ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 }

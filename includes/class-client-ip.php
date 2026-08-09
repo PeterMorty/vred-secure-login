@@ -38,7 +38,7 @@ final class Client_IP {
 		'2c0f:f248::/32',
 	);
 
-	/** Resolve the visitor IP without trusting arbitrary forwarding headers. */
+	/** Resolve the visitor identity without trusting arbitrary forwarding headers. */
 	public function get(): string {
 		$remote = $this->normalize_ip( (string) ( $_SERVER['REMOTE_ADDR'] ?? '' ) );
 
@@ -47,17 +47,17 @@ final class Client_IP {
 		}
 
 		if ( ! $this->is_cloudflare_ip( $remote ) ) {
-			return $remote;
+			return $this->rate_limit_identity( $remote );
 		}
 
 		$connecting_ipv6 = $this->normalize_ip( (string) ( $_SERVER['HTTP_CF_CONNECTING_IPV6'] ?? '' ) );
 		$connecting_ip   = $this->normalize_ip( (string) ( $_SERVER['HTTP_CF_CONNECTING_IP'] ?? '' ) );
 
 		if ( '' !== $connecting_ipv6 && $this->is_pseudo_ipv4( $connecting_ip ) ) {
-			return $connecting_ipv6;
+			return $this->rate_limit_identity( $connecting_ipv6 );
 		}
 
-		return '' !== $connecting_ip ? $connecting_ip : $remote;
+		return '' !== $connecting_ip ? $this->rate_limit_identity( $connecting_ip ) : '';
 	}
 
 	/** Normalize a valid IPv4 or IPv6 address. */
@@ -79,6 +79,19 @@ final class Client_IP {
 		}
 
 		return (string) inet_ntop( $packed );
+	}
+
+	/** Aggregate IPv6 clients to a stable /64 rate-limit identity. */
+	private function rate_limit_identity( string $ip ): string {
+		$packed = inet_pton( $ip );
+
+		if ( false === $packed || 16 !== strlen( $packed ) ) {
+			return $ip;
+		}
+
+		$network = substr( $packed, 0, 8 ) . str_repeat( "\0", 8 );
+
+		return (string) inet_ntop( $network ) . '/64';
 	}
 
 	/** Check whether Cloudflare supplied a Class E pseudo IPv4 address. */

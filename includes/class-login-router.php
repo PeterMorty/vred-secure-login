@@ -15,41 +15,27 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 final class Login_Router {
 	private array $settings;
-	private string $rewrite_rule;
 	private bool $serving_custom_login = false;
 
 	public function __construct( array $settings ) {
-		$this->settings     = $settings;
-		$this->rewrite_rule = '^' . preg_quote( $settings['login_slug'], '#' ) . '/?$';
+		$this->settings = $settings;
 	}
 
 	/** Register routing and URL hooks. */
 	public function register_hooks(): void {
-		add_action( 'init', array( $this, 'register_rewrite_rule' ), 1 );
+		$this->prepare_login_context();
+
 		add_action( 'init', array( $this, 'block_direct_access' ), 2 );
 		add_action( 'parse_request', array( $this, 'handle_custom_login_request' ), 0 );
 		add_filter( 'site_url', array( $this, 'filter_site_url' ), 10, 2 );
 		add_filter( 'wp_redirect', array( $this, 'filter_redirect' ) );
+		add_filter( 'recovery_mode_begin_url', array( $this, 'filter_recovery_mode_begin_url' ) );
 		remove_action( 'template_redirect', 'wp_redirect_admin_locations', 1000 );
-	}
-
-	/** Register the private top-level route. */
-	public function register_rewrite_rule(): void {
-		add_rewrite_rule( $this->rewrite_rule, 'index.php', 'top' );
-	}
-
-	/** Remove the private route from the current rewrite registry. */
-	public function unregister_rewrite_rule(): void {
-		global $wp_rewrite;
-
-		if ( isset( $wp_rewrite->extra_rules_top ) ) {
-			unset( $wp_rewrite->extra_rules_top[ $this->rewrite_rule ] );
-		}
 	}
 
 	/** Serve the native login controller on the custom route. */
 	public function handle_custom_login_request( WP $wp ): void {
-		if ( $wp->matched_rule !== $this->rewrite_rule && trim( $wp->request, '/' ) !== $this->settings['login_slug'] ) {
+		if ( trim( $wp->request, '/' ) !== $this->settings['login_slug'] && ! $this->is_custom_login_request() ) {
 			return;
 		}
 
@@ -62,21 +48,29 @@ final class Login_Router {
 		exit;
 	}
 
-	/** Block the physical login and unauthenticated admin navigation. */
+	/** Block physical login, disclosure aliases and unauthenticated admin navigation. */
 	public function block_direct_access(): void {
 		if ( $this->skip_access_blocking() ) {
 			return;
+		}
+
+		if ( $this->is_disclosure_alias_request() ) {
+			$this->send_404();
 		}
 
 		if ( $this->is_physical_login_request() ) {
 			$query_action   = isset( $_GET['action'] ) && is_string( $_GET['action'] ) ? wp_unslash( $_GET['action'] ) : '';
 			$request_action = isset( $_REQUEST['action'] ) && is_string( $_REQUEST['action'] ) ? wp_unslash( $_REQUEST['action'] ) : '';
 
-			if ( 'postpass' !== $query_action || 'postpass' !== $request_action ) {
-				$this->send_404();
+			if ( 'postpass' === $query_action && 'postpass' === $request_action ) {
+				return;
 			}
 
-			return;
+			if ( 'entered_recovery_mode' === $query_action && 'entered_recovery_mode' === $request_action && wp_is_recovery_mode() ) {
+				return;
+			}
+
+			$this->send_404();
 		}
 
 		if ( is_admin() && ! is_user_logged_in() && ! $this->is_public_admin_endpoint() ) {
@@ -106,35 +100,69 @@ final class Login_Router {
 		return $location;
 	}
 
+	/** Keep the initial Recovery Mode link on the physical login controller. */
+	public function filter_recovery_mode_begin_url( string $url ): string {
+		return $this->physicalize_login_url( $url );
+	}
+
 	/** Build the public custom login URL. */
 	private function login_url(): string {
 		return home_url( '/' . $this->settings['login_slug'] . '/' );
 	}
 
+	/** Set the native login context before locale, themes and init run. */
+	private function prepare_login_context(): void {
+		if ( ! $this->is_custom_login_request() ) {
+			return;
+		}
+
+		global $pagenow;
+		$pagenow = 'wp-login.php';
+
+		$script_name = wp_parse_url( $this->login_url(), PHP_URL_PATH );
+
+		if ( is_string( $script_name ) && '' !== $script_name ) {
+			$_SERVER['SCRIPT_NAME'] = $script_name;
+		}
+	}
+
 	/** Convert a physical login URL while preserving query and fragment. */
 	private function customize_login_url( string $url ): string {
-		$query    = '';
-		$fragment = '';
-
-		if ( str_starts_with( $url, 'wp-login.php' ) || str_starts_with( $url, '/wp-login.php' ) ) {
-			$parts = wp_parse_url( ltrim( $url, '/' ) );
-		} else {
-			$parts = wp_parse_url( $url );
-		}
-
-		if ( is_array( $parts ) ) {
-			$query    = isset( $parts['query'] ) ? '?' . $parts['query'] : '';
-			$fragment = isset( $parts['fragment'] ) ? '#' . $parts['fragment'] : '';
-		}
-
-		$custom = $this->login_url();
-		$scheme = is_array( $parts ) ? ( $parts['scheme'] ?? '' ) : '';
+		$parts    = $this->parse_login_url( $url );
+		$query    = is_array( $parts ) && isset( $parts['query'] ) ? '?' . $parts['query'] : '';
+		$fragment = is_array( $parts ) && isset( $parts['fragment'] ) ? '#' . $parts['fragment'] : '';
+		$custom   = $this->login_url();
+		$scheme   = is_array( $parts ) ? ( $parts['scheme'] ?? '' ) : '';
 
 		if ( 'http' === $scheme || 'https' === $scheme ) {
 			$custom = set_url_scheme( $custom, $scheme );
 		}
 
 		return $custom . $query . $fragment;
+	}
+
+	/** Restore a physical login URL while preserving query and fragment. */
+	private function physicalize_login_url( string $url ): string {
+		$parts    = wp_parse_url( $url );
+		$query    = is_array( $parts ) && isset( $parts['query'] ) ? '?' . $parts['query'] : '';
+		$fragment = is_array( $parts ) && isset( $parts['fragment'] ) ? '#' . $parts['fragment'] : '';
+		$scheme   = is_array( $parts ) ? ( $parts['scheme'] ?? '' ) : '';
+		$site_url = (string) get_option( 'siteurl' );
+
+		if ( 'http' === $scheme || 'https' === $scheme ) {
+			$site_url = set_url_scheme( $site_url, $scheme );
+		}
+
+		return trailingslashit( $site_url ) . 'wp-login.php' . $query . $fragment;
+	}
+
+	/** Parse absolute or relative login URLs. */
+	private function parse_login_url( string $url ): array|false {
+		if ( str_starts_with( $url, 'wp-login.php' ) || str_starts_with( $url, '/wp-login.php' ) ) {
+			return wp_parse_url( ltrim( $url, '/' ) );
+		}
+
+		return wp_parse_url( $url );
 	}
 
 	/** Check direct site_url() login paths. */
@@ -184,11 +212,54 @@ final class Login_Router {
 		return untrailingslashit( $parts['path'] ) === $login_path;
 	}
 
+	/** Check the exact public custom login request. */
+	private function is_custom_login_request(): bool {
+		return $this->current_request_path() === $this->settings['login_slug'];
+	}
+
+	/** Get the request path relative to the site's public home URL. */
+	private function current_request_path(): string {
+		$request_uri = isset( $_SERVER['REQUEST_URI'] ) && is_string( $_SERVER['REQUEST_URI'] ) ? $_SERVER['REQUEST_URI'] : '';
+		$path        = wp_parse_url( $request_uri, PHP_URL_PATH );
+
+		if ( ! is_string( $path ) ) {
+			return '';
+		}
+
+		$home_path = wp_parse_url( home_url( '/' ), PHP_URL_PATH );
+		$home_path = is_string( $home_path ) ? '/' . trim( $home_path, '/' ) : '';
+
+		if ( '/' !== $home_path && '' !== $home_path ) {
+			if ( $path === $home_path ) {
+				return '';
+			}
+
+			if ( ! str_starts_with( $path, $home_path . '/' ) ) {
+				return trim( $path, '/' );
+			}
+
+			$path = substr( $path, strlen( $home_path ) );
+		}
+
+		return trim( $path, '/' );
+	}
+
 	/** Check whether WordPress is handling the physical login script. */
 	private function is_physical_login_request(): bool {
 		global $pagenow;
 
-		return 'wp-login.php' === $pagenow;
+		return 'wp-login.php' === $pagenow && ! $this->is_custom_login_request();
+	}
+
+	/** Block public core aliases that disclose the custom login URL. */
+	private function is_disclosure_alias_request(): bool {
+		global $pagenow;
+
+		if ( 'wp-signup.php' === $pagenow ) {
+			return true;
+		}
+
+		return 'wp-register.php' === $this->current_request_path();
 	}
 
 	/** Keep public WordPress admin endpoints available. */

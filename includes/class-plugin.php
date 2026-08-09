@@ -26,24 +26,10 @@ final class Plugin {
 
 		$settings = Settings::get();
 
-		if ( ! self::custom_url_disabled() && ! empty( $settings['custom_url_enabled'] ) && '' !== (string) get_option( 'permalink_structure' ) ) {
-			$router = new Login_Router( $settings );
-			$router->register_rewrite_rule();
-			flush_rewrite_rules( false );
+		if ( ! empty( $settings['custom_url_enabled'] ) && ( ! Settings::custom_url_supported() || ! Settings::login_slug_available( $settings['login_slug'] ) ) ) {
+			$settings['custom_url_enabled'] = 0;
+			update_option( Settings::OPTION, $settings );
 		}
-	}
-
-	/** Restore native routing after deactivation while retaining plugin data. */
-	public static function deactivate(): void {
-		$settings = Settings::get();
-
-		if ( empty( $settings['custom_url_enabled'] ) ) {
-			return;
-		}
-
-		$router = new Login_Router( $settings );
-		$router->unregister_rewrite_rule();
-		flush_rewrite_rules( false );
 	}
 
 	/** Bootstrap plugin hooks. */
@@ -59,7 +45,12 @@ final class Plugin {
 
 		$config = Settings::get();
 
-		if ( ! self::custom_url_disabled() && ! empty( $config['custom_url_enabled'] ) && '' !== (string) get_option( 'permalink_structure' ) ) {
+		if ( ! empty( $config['custom_url_enabled'] ) && ! Settings::custom_url_supported() ) {
+			$config['custom_url_enabled'] = 0;
+			update_option( Settings::OPTION, $config );
+		}
+
+		if ( ! self::custom_url_disabled() && ! empty( $config['custom_url_enabled'] ) ) {
 			$router = new Login_Router( $config );
 			$router->register_hooks();
 		}

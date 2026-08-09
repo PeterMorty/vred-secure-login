@@ -24,7 +24,8 @@ final class Rate_Limiter {
 	private Client_IP $client_ip;
 	private string $ip = '';
 	private string $identifier = '';
-	private bool $blocked = false;
+	private bool $global_blocked = false;
+	private array $resolved_account_buckets = array();
 
 	public function __construct( Attempt_Repository $repository, Client_IP $client_ip ) {
 		$this->repository = $repository;
@@ -38,22 +39,33 @@ final class Rate_Limiter {
 		add_filter( 'authenticate', array( $this, 'handle_authentication_result' ), 100, 3 );
 	}
 
-	/** Capture the normalized request identity. */
+	/** Capture the request identity and current global IP state. */
 	public function capture_credentials( mixed $user, string $username, string $password ): mixed {
-		$this->ip         = $this->client_ip->get();
-		$this->identifier = $this->normalize_identifier( $username );
-		$this->blocked    = '' !== $this->ip && $this->is_request_blocked();
+		$this->ip                       = $this->client_ip->get();
+		$this->identifier               = $this->normalize_identifier( $username );
+		$this->resolved_account_buckets = array();
+		$this->global_blocked           = '' !== $this->ip && $this->repository->any_blocked( array( $this->ip_bucket() ), time() );
 
 		return $user;
 	}
 
 	/** Block known users before WordPress performs the password hash check. */
 	public function block_known_user( mixed $user, string $password ): mixed {
-		if ( ! $user instanceof WP_User ) {
+		if ( ! $user instanceof WP_User || '' === $this->ip ) {
 			return $user;
 		}
 
-		return $this->blocked ? $this->lock_error() : $user;
+		$bucket = $this->account_bucket( $user->ID );
+
+		if ( ! in_array( $bucket, $this->resolved_account_buckets, true ) ) {
+			$this->resolved_account_buckets[] = $bucket;
+		}
+
+		if ( $this->global_blocked || $this->repository->any_blocked( array( $bucket ), time() ) ) {
+			return $this->lock_error();
+		}
+
+		return $user;
 	}
 
 	/** Record final authentication failures and enforce active blocks. */
@@ -70,20 +82,61 @@ final class Rate_Limiter {
 			return $user;
 		}
 
-		if ( $this->blocked ) {
+		$now = time();
+
+		if ( $user instanceof WP_User ) {
+			return $this->handle_success( $user, $now );
+		}
+
+		if ( $this->global_blocked ) {
 			return $this->lock_error();
 		}
 
-		if ( $user instanceof WP_User ) {
-			$this->clear_account_buckets( $user );
-
+		if ( ! $user instanceof WP_Error || ! $this->is_counted_failure( $user ) ) {
 			return $user;
 		}
 
-		if ( ! $user instanceof WP_Error ) {
-			return $user;
+		$window  = self::WINDOW_MINUTES * MINUTE_IN_SECONDS;
+		$lockout = self::LOCKOUT_MINUTES * MINUTE_IN_SECONDS;
+		$buckets = array_values( array_unique( $this->resolved_account_buckets ) );
+
+		if ( empty( $buckets ) && '' !== $this->identifier ) {
+			$buckets[] = $this->unknown_account_bucket();
 		}
 
+		if ( ! empty( $buckets ) && $this->repository->any_blocked( $buckets, $now ) ) {
+			return $this->lock_error();
+		}
+
+		foreach ( $buckets as $bucket ) {
+			$this->repository->register_failure( $bucket, self::ALLOWED_ATTEMPTS, $window, $lockout, $now );
+		}
+
+		$ip_bucket = $this->ip_bucket();
+		$this->repository->register_failure( $ip_bucket, self::GLOBAL_IP_ATTEMPTS, $window, $lockout, $now );
+		$this->repository->maybe_cleanup( $now );
+
+		$buckets[] = $ip_bucket;
+
+		return $this->repository->any_blocked( $buckets, $now ) ? $this->lock_error() : $user;
+	}
+
+	/** Clear a successful account counter without racing a newly created block. */
+	private function handle_success( WP_User $user, int $now ): WP_User|WP_Error {
+		$account_bucket = $this->account_bucket( $user->ID );
+		$buckets        = array( $this->ip_bucket(), $account_bucket );
+
+		if ( $this->repository->any_blocked( $buckets, $now ) ) {
+			return $this->lock_error();
+		}
+
+		$this->repository->clear_if_not_blocked( $account_bucket, $now );
+
+		return $this->repository->any_blocked( $buckets, $now ) ? $this->lock_error() : $user;
+	}
+
+	/** Check whether the final authentication error represents failed credentials. */
+	private function is_counted_failure( WP_Error $error ): bool {
 		$failure_codes = array(
 			'invalid_username',
 			'invalid_email',
@@ -91,56 +144,7 @@ final class Rate_Limiter {
 			'authentication_failed',
 		);
 
-		if ( ! array_intersect( $user->get_error_codes(), $failure_codes ) ) {
-			return $user;
-		}
-
-		$now     = time();
-		$window  = self::WINDOW_MINUTES * MINUTE_IN_SECONDS;
-		$lockout = self::LOCKOUT_MINUTES * MINUTE_IN_SECONDS;
-		$buckets = array( $this->ip_bucket() );
-
-		if ( '' !== $this->identifier ) {
-			$buckets[] = $this->combined_bucket();
-			$this->repository->register_failure( $this->combined_bucket(), self::ALLOWED_ATTEMPTS, $window, $lockout, $now );
-		}
-
-		$this->repository->register_failure( $this->ip_bucket(), self::GLOBAL_IP_ATTEMPTS, $window, $lockout, $now );
-		$this->repository->maybe_cleanup( $now );
-
-		return $this->repository->any_blocked( $buckets, $now ) ? $this->lock_error() : $user;
-	}
-
-	/** Clear account-specific counters after successful authentication. */
-	private function clear_account_buckets( WP_User $user ): void {
-		$identifiers = array_unique(
-			array_filter(
-				array(
-					$this->identifier,
-					$this->normalize_identifier( $user->user_login ),
-					$this->normalize_identifier( $user->user_email ),
-				)
-			)
-		);
-
-		$buckets = array();
-
-		foreach ( $identifiers as $identifier ) {
-			$buckets[] = $this->bucket_key( 'account', $this->ip . "\n" . $identifier );
-		}
-
-		$this->repository->delete_many( $buckets );
-	}
-
-	/** Check both active counters. */
-	private function is_request_blocked(): bool {
-		$buckets = array( $this->ip_bucket() );
-
-		if ( '' !== $this->identifier ) {
-			$buckets[] = $this->combined_bucket();
-		}
-
-		return $this->repository->any_blocked( $buckets, time() );
+		return (bool) array_intersect( $error->get_error_codes(), $failure_codes );
 	}
 
 	/** Build the global IP bucket. */
@@ -148,9 +152,14 @@ final class Rate_Limiter {
 		return $this->bucket_key( 'ip', $this->ip );
 	}
 
-	/** Build the IP plus identifier bucket. */
-	private function combined_bucket(): string {
-		return $this->bucket_key( 'account', $this->ip . "\n" . $this->identifier );
+	/** Build a stable IP plus WordPress user bucket. */
+	private function account_bucket( int $user_id ): string {
+		return $this->bucket_key( 'account', $this->ip . "\n" . $user_id );
+	}
+
+	/** Build the IP plus submitted identifier bucket for unknown users. */
+	private function unknown_account_bucket(): string {
+		return $this->bucket_key( 'unknown', $this->ip . "\n" . $this->identifier );
 	}
 
 	/** Create a site-specific HMAC key without storing raw identities. */
