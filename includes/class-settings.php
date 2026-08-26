@@ -75,7 +75,7 @@ final class Settings {
 
 		add_settings_field(
 			'rate_limit_enabled',
-			__( 'Limit login attempts', 'vred-secure-login' ),
+			__( 'Limit access attempts', 'vred-secure-login' ),
 			array( $this, 'render_rate_limit_enabled' ),
 			'general',
 			'vred_secure_login',

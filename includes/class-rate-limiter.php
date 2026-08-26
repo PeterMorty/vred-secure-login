@@ -1,6 +1,6 @@
 <?php
 /**
- * Login attempt limiter.
+ * Access attempt limiter.
  *
  * @package VRED_Secure_Login
  */
@@ -17,6 +17,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 final class Rate_Limiter {
 	private const ALLOWED_ATTEMPTS = 5;
 	private const GLOBAL_IP_ATTEMPTS = 25;
+	private const RESET_ALLOWED_REQUESTS = 3;
+	private const RESET_GLOBAL_IP_REQUESTS = 10;
 	private const WINDOW_MINUTES = 15;
 	private const LOCKOUT_MINUTES = 30;
 
@@ -32,11 +34,12 @@ final class Rate_Limiter {
 		$this->client_ip  = $client_ip;
 	}
 
-	/** Register authentication hooks. */
+	/** Register authentication and password recovery hooks. */
 	public function register_hooks(): void {
 		add_filter( 'authenticate', array( $this, 'capture_credentials' ), 1, 3 );
 		add_filter( 'wp_authenticate_user', array( $this, 'block_known_user' ), 5, 2 );
 		add_filter( 'authenticate', array( $this, 'handle_authentication_result' ), 100, 3 );
+		add_filter( 'lostpassword_errors', array( $this, 'limit_password_reset_requests' ), 100, 2 );
 	}
 
 	/** Capture the request identity and current global IP state. */
@@ -121,6 +124,43 @@ final class Rate_Limiter {
 		return $this->repository->any_blocked( $buckets, $now ) ? $this->lock_error() : $user;
 	}
 
+	/** Limit valid password reset requests before WordPress creates a reset key or sends email. */
+	public function limit_password_reset_requests( WP_Error $errors, mixed $user_data ): WP_Error {
+		if ( $errors->has_errors() || ! $user_data instanceof WP_User ) {
+			return $errors;
+		}
+
+		$ip = $this->client_ip->get();
+
+		if ( '' === $ip ) {
+			return $errors;
+		}
+
+		$now            = time();
+		$account_bucket = $this->password_reset_account_bucket( $user_data->ID );
+		$ip_bucket      = $this->password_reset_ip_bucket( $ip );
+		$buckets        = array( $account_bucket, $ip_bucket );
+
+		if ( $this->repository->any_blocked( $buckets, $now ) ) {
+			$errors->add( 'vred_secure_login_reset_locked', __( '<strong>Error:</strong> Too many password reset requests. Please try again later.', 'vred-secure-login' ) );
+
+			return $errors;
+		}
+
+		$window  = self::WINDOW_MINUTES * MINUTE_IN_SECONDS;
+		$lockout = self::LOCKOUT_MINUTES * MINUTE_IN_SECONDS;
+
+		$this->repository->register_failure( $account_bucket, self::RESET_ALLOWED_REQUESTS + 1, $window, $lockout, $now );
+		$this->repository->register_failure( $ip_bucket, self::RESET_GLOBAL_IP_REQUESTS + 1, $window, $lockout, $now );
+		$this->repository->maybe_cleanup( $now );
+
+		if ( $this->repository->any_blocked( $buckets, $now ) ) {
+			$errors->add( 'vred_secure_login_reset_locked', __( '<strong>Error:</strong> Too many password reset requests. Please try again later.', 'vred-secure-login' ) );
+		}
+
+		return $errors;
+	}
+
 	/** Clear a successful account counter without racing a newly created block. */
 	private function handle_success( WP_User $user, int $now ): WP_User|WP_Error {
 		$account_bucket = $this->account_bucket( $user->ID );
@@ -147,19 +187,29 @@ final class Rate_Limiter {
 		return (bool) array_intersect( $error->get_error_codes(), $failure_codes );
 	}
 
-	/** Build the global IP bucket. */
+	/** Build the global login IP bucket. */
 	private function ip_bucket(): string {
 		return $this->bucket_key( 'ip', $this->ip );
 	}
 
-	/** Build a stable IP plus WordPress user bucket. */
+	/** Build a stable IP plus WordPress user login bucket. */
 	private function account_bucket( int $user_id ): string {
 		return $this->bucket_key( 'account', $this->ip . "\n" . $user_id );
 	}
 
-	/** Build the IP plus submitted identifier bucket for unknown users. */
+	/** Build the IP plus submitted identifier bucket for unknown login users. */
 	private function unknown_account_bucket(): string {
 		return $this->bucket_key( 'unknown', $this->ip . "\n" . $this->identifier );
+	}
+
+	/** Build the global password reset IP bucket. */
+	private function password_reset_ip_bucket( string $ip ): string {
+		return $this->bucket_key( 'reset-ip', $ip );
+	}
+
+	/** Build the site-wide password reset bucket for one WordPress account. */
+	private function password_reset_account_bucket( int $user_id ): string {
+		return $this->bucket_key( 'reset-account', (string) $user_id );
 	}
 
 	/** Create a site-specific HMAC key without storing raw identities. */
@@ -174,7 +224,7 @@ final class Rate_Limiter {
 		return strtolower( trim( $identifier ) );
 	}
 
-	/** Return a generic non-enumerating lockout error. */
+	/** Return a generic non-enumerating login lockout error. */
 	private function lock_error(): WP_Error {
 		return new WP_Error(
 			'vred_secure_login_locked',
