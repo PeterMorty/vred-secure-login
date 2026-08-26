@@ -28,6 +28,10 @@ final class Rate_Limiter {
 	private string $identifier = '';
 	private bool $global_blocked = false;
 	private array $resolved_account_buckets = array();
+	private int $pending_reset_user_id = 0;
+	private string $pending_reset_user_login = '';
+	private string $pending_reset_ip = '';
+	private bool $pending_reset_ready = false;
 
 	public function __construct( Attempt_Repository $repository, Client_IP $client_ip ) {
 		$this->repository = $repository;
@@ -39,7 +43,9 @@ final class Rate_Limiter {
 		add_filter( 'authenticate', array( $this, 'capture_credentials' ), 1, 3 );
 		add_filter( 'wp_authenticate_user', array( $this, 'block_known_user' ), 5, 2 );
 		add_filter( 'authenticate', array( $this, 'handle_authentication_result' ), 100, 3 );
-		add_filter( 'lostpassword_errors', array( $this, 'limit_password_reset_requests' ), 100, 2 );
+		add_filter( 'lostpassword_errors', array( $this, 'precheck_password_reset_request' ), 100, 2 );
+		add_action( 'retrieve_password', array( $this, 'arm_password_reset_counter' ), PHP_INT_MAX );
+		add_filter( 'allow_password_reset', array( $this, 'count_password_reset_request' ), PHP_INT_MAX, 2 );
 	}
 
 	/** Capture the request identity and current global IP state. */
@@ -124,41 +130,76 @@ final class Rate_Limiter {
 		return $this->repository->any_blocked( $buckets, $now ) ? $this->lock_error() : $user;
 	}
 
-	/** Limit valid password reset requests before WordPress creates a reset key or sends email. */
-	public function limit_password_reset_requests( WP_Error $errors, mixed $user_data ): WP_Error {
+	/** Precheck password reset lockouts without consuming request quota. */
+	public function precheck_password_reset_request( WP_Error $errors, mixed $user_data ): WP_Error {
+		$this->clear_pending_password_reset();
+
 		if ( $errors->has_errors() || ! $user_data instanceof WP_User ) {
 			return $errors;
 		}
 
-		$ip = $this->client_ip->get();
+		$ip             = $this->client_ip->get();
+		$account_bucket = $this->password_reset_account_bucket( $user_data->ID );
+		$buckets        = array( $account_bucket );
 
-		if ( '' === $ip ) {
+		if ( '' !== $ip ) {
+			$buckets[] = $this->password_reset_ip_bucket( $ip );
+		}
+
+		if ( $this->repository->any_blocked( $buckets, time() ) ) {
+			$errors->add( 'vred_secure_login_reset_locked', __( '<strong>Error:</strong> Too many password reset requests. Please try again later.', 'vred-secure-login' ) );
+
 			return $errors;
+		}
+
+		$this->pending_reset_user_id    = $user_data->ID;
+		$this->pending_reset_user_login = $user_data->user_login;
+		$this->pending_reset_ip         = $ip;
+
+		return $errors;
+	}
+
+	/** Arm reset counting only when WordPress is actually creating a reset key. */
+	public function arm_password_reset_counter( string $user_login ): void {
+		if ( 0 === $this->pending_reset_user_id || $this->pending_reset_user_login !== $user_login ) {
+			return;
+		}
+
+		$this->pending_reset_ready = true;
+	}
+
+	/** Count an allowed reset request and stop the request that reaches a limit. */
+	public function count_password_reset_request( mixed $allow, int $user_id ): mixed {
+		if ( ! $this->pending_reset_ready || $this->pending_reset_user_id !== $user_id ) {
+			return $allow;
+		}
+
+		$this->pending_reset_ready = false;
+
+		if ( is_wp_error( $allow ) || ! $allow ) {
+			$this->clear_pending_password_reset();
+
+			return $allow;
 		}
 
 		$now            = time();
-		$account_bucket = $this->password_reset_account_bucket( $user_data->ID );
-		$ip_bucket      = $this->password_reset_ip_bucket( $ip );
-		$buckets        = array( $account_bucket, $ip_bucket );
-
-		if ( $this->repository->any_blocked( $buckets, $now ) ) {
-			$errors->add( 'vred_secure_login_reset_locked', __( '<strong>Error:</strong> Too many password reset requests. Please try again later.', 'vred-secure-login' ) );
-
-			return $errors;
-		}
-
-		$window  = self::WINDOW_MINUTES * MINUTE_IN_SECONDS;
-		$lockout = self::LOCKOUT_MINUTES * MINUTE_IN_SECONDS;
+		$window         = self::WINDOW_MINUTES * MINUTE_IN_SECONDS;
+		$lockout        = self::LOCKOUT_MINUTES * MINUTE_IN_SECONDS;
+		$account_bucket = $this->password_reset_account_bucket( $user_id );
+		$buckets        = array( $account_bucket );
 
 		$this->repository->register_failure( $account_bucket, self::RESET_ALLOWED_REQUESTS + 1, $window, $lockout, $now );
-		$this->repository->register_failure( $ip_bucket, self::RESET_GLOBAL_IP_REQUESTS + 1, $window, $lockout, $now );
-		$this->repository->maybe_cleanup( $now );
 
-		if ( $this->repository->any_blocked( $buckets, $now ) ) {
-			$errors->add( 'vred_secure_login_reset_locked', __( '<strong>Error:</strong> Too many password reset requests. Please try again later.', 'vred-secure-login' ) );
+		if ( '' !== $this->pending_reset_ip ) {
+			$ip_bucket = $this->password_reset_ip_bucket( $this->pending_reset_ip );
+			$this->repository->register_failure( $ip_bucket, self::RESET_GLOBAL_IP_REQUESTS + 1, $window, $lockout, $now );
+			$buckets[] = $ip_bucket;
 		}
 
-		return $errors;
+		$this->repository->maybe_cleanup( $now );
+		$this->clear_pending_password_reset();
+
+		return $this->repository->any_blocked( $buckets, $now ) ? $this->reset_lock_error() : $allow;
 	}
 
 	/** Clear a successful account counter without racing a newly created block. */
@@ -224,11 +265,27 @@ final class Rate_Limiter {
 		return strtolower( trim( $identifier ) );
 	}
 
+	/** Clear request-scoped password reset state. */
+	private function clear_pending_password_reset(): void {
+		$this->pending_reset_user_id    = 0;
+		$this->pending_reset_user_login = '';
+		$this->pending_reset_ip         = '';
+		$this->pending_reset_ready      = false;
+	}
+
 	/** Return a generic non-enumerating login lockout error. */
 	private function lock_error(): WP_Error {
 		return new WP_Error(
 			'vred_secure_login_locked',
 			__( '<strong>Error:</strong> Too many login attempts. Please try again later.', 'vred-secure-login' )
+		);
+	}
+
+	/** Return a generic non-enumerating password reset lockout error. */
+	private function reset_lock_error(): WP_Error {
+		return new WP_Error(
+			'vred_secure_login_reset_locked',
+			__( '<strong>Error:</strong> Too many password reset requests. Please try again later.', 'vred-secure-login' )
 		);
 	}
 }

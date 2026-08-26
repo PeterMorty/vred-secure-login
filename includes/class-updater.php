@@ -13,6 +13,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 final class Updater {
 	private const CACHE_KEY = 'vred_secure_login_remote_plugin_info';
+	private const FAILURE_CACHE_KEY = 'vred_secure_login_remote_plugin_info_failure';
+	private const FAILURE_CACHE_SECONDS = 300;
 
 	/** Register update hooks. */
 	public static function boot(): void {
@@ -125,6 +127,7 @@ final class Updater {
 		}
 
 		delete_site_transient( self::CACHE_KEY );
+		delete_site_transient( self::FAILURE_CACHE_KEY );
 		delete_site_transient( 'update_plugins' );
 	}
 
@@ -182,10 +185,16 @@ final class Updater {
 			return $plugin_info;
 		}
 
+		if ( false !== get_site_transient( self::FAILURE_CACHE_KEY ) ) {
+			$plugin_info = array();
+
+			return $plugin_info;
+		}
+
 		$update_url = self::validate_remote_url( VRED_SECURE_LOGIN_UPDATE_URL );
 
 		if ( '' === $update_url ) {
-			$plugin_info = array();
+			$plugin_info = self::cache_remote_failure();
 
 			return $plugin_info;
 		}
@@ -203,7 +212,7 @@ final class Updater {
 		);
 
 		if ( is_wp_error( $response ) ) {
-			$plugin_info = array();
+			$plugin_info = self::cache_remote_failure();
 
 			return $plugin_info;
 		}
@@ -213,7 +222,7 @@ final class Updater {
 		$data = json_decode( $body, true );
 
 		if ( 200 !== $code || ! is_array( $data ) ) {
-			$plugin_info = array();
+			$plugin_info = self::cache_remote_failure();
 
 			return $plugin_info;
 		}
@@ -221,14 +230,22 @@ final class Updater {
 		$plugin_info = self::sanitize_remote_plugin_info( $data );
 
 		if ( empty( $plugin_info['version'] ) || empty( $plugin_info['download_url'] ) ) {
-			$plugin_info = array();
+			$plugin_info = self::cache_remote_failure();
 
 			return $plugin_info;
 		}
 
+		delete_site_transient( self::FAILURE_CACHE_KEY );
 		set_site_transient( self::CACHE_KEY, $plugin_info, HOUR_IN_SECONDS );
 
 		return $plugin_info;
+	}
+
+	/** Cache a short-lived updater failure to avoid repeated blocking requests. */
+	private static function cache_remote_failure(): array {
+		set_site_transient( self::FAILURE_CACHE_KEY, 1, self::FAILURE_CACHE_SECONDS );
+
+		return array();
 	}
 
 	/** Sanitize the remote manifest before using it. */

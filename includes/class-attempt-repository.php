@@ -33,25 +33,21 @@ final class Attempt_Repository {
 		return null !== $wpdb->get_var( $sql );
 	}
 
-	/** Register one failed attempt with an atomic counter transition. */
+	/** Register one failed attempt with a single atomic counter transition. */
 	public function register_failure( string $bucket_key, int $threshold, int $window_seconds, int $lockout_seconds, int $now ): void {
 		global $wpdb;
 
-		$table          = self::table_name();
-		$window_expires = $now + $window_seconds;
-		$blocked_until  = $now + $lockout_seconds;
+		$table                 = self::table_name();
+		$window_expires        = $now + $window_seconds;
+		$blocked_until         = $now + $lockout_seconds;
+		$initial_blocked_until = $threshold <= 1 ? $blocked_until : 0;
 
 		$wpdb->query(
 			$wpdb->prepare(
-				"INSERT IGNORE INTO {$table} (bucket_key, attempts, window_expires, blocked_until) VALUES (%s, 0, 0, 0)",
-				$bucket_key
-			)
-		);
-
-		$wpdb->query(
-			$wpdb->prepare(
-				"UPDATE {$table}
-				SET blocked_until = CASE
+				"INSERT INTO {$table} (bucket_key, attempts, window_expires, blocked_until)
+				VALUES (%s, 1, %d, %d)
+				ON DUPLICATE KEY UPDATE
+					blocked_until = CASE
 						WHEN blocked_until > %d THEN blocked_until
 						WHEN window_expires <= %d THEN IF(%d <= 1, %d, 0)
 						WHEN attempts + 1 >= %d THEN %d
@@ -64,18 +60,19 @@ final class Attempt_Repository {
 					window_expires = CASE
 						WHEN window_expires <= %d THEN %d
 						ELSE window_expires
-					END
-				WHERE bucket_key = %s",
-				$now,
-				$now,
-				$threshold,
-				$blocked_until,
-				$threshold,
-				$blocked_until,
-				$now,
-				$now,
+					END",
+				$bucket_key,
 				$window_expires,
-				$bucket_key
+				$initial_blocked_until,
+				$now,
+				$now,
+				$threshold,
+				$blocked_until,
+				$threshold,
+				$blocked_until,
+				$now,
+				$now,
+				$window_expires
 			)
 		);
 	}

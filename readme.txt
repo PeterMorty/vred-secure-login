@@ -50,6 +50,7 @@ No. Version 1.1.0 is intentionally limited to standard single-site installations
 
 = 1.1.0 =
 * Added rate limiting for password reset requests through the native WordPress recovery flow.
+* Hardened reset request accounting, atomic counters and updater failure caching.
 
 = 1.0.0 =
 * Initial release.
