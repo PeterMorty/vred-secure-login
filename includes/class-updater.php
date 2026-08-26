@@ -126,6 +126,20 @@ final class Updater {
 			return;
 		}
 
+		$updated_plugins = array();
+
+		if ( ! empty( $options['plugin'] ) && is_string( $options['plugin'] ) ) {
+			$updated_plugins[] = $options['plugin'];
+		}
+
+		if ( ! empty( $options['plugins'] ) && is_array( $options['plugins'] ) ) {
+			$updated_plugins = array_merge( $updated_plugins, $options['plugins'] );
+		}
+
+		if ( ! in_array( VRED_SECURE_LOGIN_BASENAME, $updated_plugins, true ) ) {
+			return;
+		}
+
 		delete_site_transient( self::CACHE_KEY );
 		delete_site_transient( self::FAILURE_CACHE_KEY );
 		delete_site_transient( 'update_plugins' );

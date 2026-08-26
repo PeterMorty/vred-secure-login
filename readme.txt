@@ -2,7 +2,7 @@
 Contributors: vred
 Tags: login, security, brute force, login url, password reset
 Requires at least: 6.6
-Tested up to: 7.0.4
+Tested up to: 7.1
 Requires PHP: 8.1
 Stable tag: 1.1.0
 License: GPLv2 or later
